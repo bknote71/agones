@@ -24,7 +24,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	agonesv1 "agones.dev/agones/pkg/apis/agones/v1"
 	autoscalingv1 "agones.dev/agones/pkg/apis/autoscaling/v1"
@@ -350,4 +352,102 @@ func TestApplyWasmPolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApplyWasmPolicyConcurrentClose(t *testing.T) {
+	t.Parallel()
+
+	utilruntime.FeatureTestMutex.Lock()
+	defer utilruntime.FeatureTestMutex.Unlock()
+	utilruntime.EnableAllFeatures()
+
+	wasmPath, err := filepath.Abs(filepath.Join("..", "..", "examples", "autoscaler-wasm", "plugin.wasm"))
+	require.NoError(t, err)
+	pluginBytes, err := os.ReadFile(wasmPath)
+	require.NoError(t, err)
+
+	t.Run("close during download discards new plugin", func(t *testing.T) {
+		downloadStarted := make(chan struct{})
+		releaseDownload := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(downloadStarted)
+			<-releaseDownload
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(pluginBytes)
+		}))
+		defer srv.Close()
+
+		fas, fleet := defaultWasmFixtures()
+		urlStr := srv.URL
+		fas.Spec.Policy.Wasm.From.URL.URL = &urlStr
+		logger := &FasLogger{fas: fas, baseLogger: utilruntime.NewLoggerWithType(fas)}
+
+		state := &fasState{}
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, applyErr := applyWasmPolicy(context.Background(), state, fas.Spec.Policy.Wasm, fleet, logger)
+			errCh <- applyErr
+		}()
+
+		select {
+		case <-downloadStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for wasm download")
+		}
+
+		state.close(context.Background())
+		close(releaseDownload)
+
+		select {
+		case err = <-errCh:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for applyWasmPolicy")
+		}
+
+		state.mu.Lock()
+		assert.Nil(t, state.wasmPlugin)
+		assert.Nil(t, state.httpClient)
+		state.mu.Unlock()
+	})
+
+	t.Run("close concurrent with execution", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(pluginBytes)
+		}))
+		defer srv.Close()
+
+		fas, fleet := defaultWasmFixtures()
+		urlStr := srv.URL
+		fas.Spec.Policy.Wasm.From.URL.URL = &urlStr
+		logger := &FasLogger{fas: fas, baseLogger: utilruntime.NewLoggerWithType(fas)}
+
+		state := &fasState{}
+		_, _, err := applyWasmPolicy(context.Background(), state, fas.Spec.Policy.Wasm, fleet, logger)
+		require.NoError(t, err)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				_, _, callErr := applyWasmPolicy(context.Background(), state, fas.Spec.Policy.Wasm, fleet, logger)
+				if callErr != nil {
+					assert.ErrorIs(t, callErr, context.Canceled)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			state.close(context.Background())
+		}()
+		wg.Wait()
+
+		state.mu.Lock()
+		assert.Nil(t, state.wasmPlugin)
+		assert.Nil(t, state.httpClient)
+		state.mu.Unlock()
+	})
 }

@@ -110,6 +110,11 @@ func applyWasmPolicy(ctx context.Context, state *fasState, wp *pluginsv1.WasmPol
 		return 0, false, errs.New("fleet parameter must not be nil")
 	}
 
+	if !state.acquire() {
+		return 0, false, context.Canceled
+	}
+	defer state.release(ctx)
+
 	if state.wasmPlugin == nil {
 		// Build URL from the WasmPolicy
 		u, err := buildURLFromConfiguration(state, wp.From.URL)
@@ -160,6 +165,10 @@ func applyWasmPolicy(ctx context.Context, state *fasState, wp *pluginsv1.WasmPol
 			return 0, false, errs.Wrapf(err, "failed to create Wasm plugin from %s", u.String())
 		}
 		state.wasmPlugin = plugin // Store the plugin in the state map
+	}
+
+	if state.isClosed() {
+		return 0, false, context.Canceled
 	}
 
 	// Create FleetAutoscaleReview
@@ -230,6 +239,11 @@ func applyWebhookPolicy(ctx context.Context, state *fasState, w *pluginsv1.URLCo
 	if f == nil {
 		return 0, false, errs.New("fleet parameter must not be nil")
 	}
+
+	if !state.acquire() {
+		return 0, false, context.Canceled
+	}
+	defer state.release(ctx)
 
 	u, err := buildURLFromConfiguration(state, w)
 	if err != nil {

@@ -69,10 +69,59 @@ import (
 type fasState struct {
 	wasmPlugin *extism.Plugin
 	httpClient *http.Client
+	inFlight   int
+	mu         sync.Mutex
+	closed     bool
+}
+
+func (s *fasState) acquire() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.inFlight++
+	return true
+}
+
+func (s *fasState) release(ctx context.Context) {
+	s.mu.Lock()
+	s.inFlight--
+	s.closeIfDrainedLocked(ctx)
+}
+
+func (s *fasState) close(ctx context.Context) {
+	s.mu.Lock()
+	s.closed = true
+	s.closeIfDrainedLocked(ctx)
+}
+
+func (s *fasState) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *fasState) closeIfDrainedLocked(ctx context.Context) {
+	var plugin *extism.Plugin
+	var client *http.Client
+	if s.closed && s.inFlight == 0 {
+		plugin, client = s.wasmPlugin, s.httpClient
+		s.wasmPlugin, s.httpClient = nil, nil
+	}
+	s.mu.Unlock()
+
+	if plugin != nil {
+		_ = plugin.Close(context.WithoutCancel(ctx))
+	}
+	if client != nil {
+		client.CloseIdleConnections()
+	}
 }
 
 // fasThread is used for tracking each Fleet's autoscaling jobs
 type fasThread struct {
+	ctx        context.Context
 	cancel     context.CancelFunc
 	state      *fasState
 	generation int64
@@ -81,12 +130,7 @@ type fasThread struct {
 // close cancels the context and cleans up any resources
 func (ft *fasThread) close(ctx context.Context) {
 	ft.cancel()
-	if ft.state.wasmPlugin != nil {
-		_ = ft.state.wasmPlugin.Close(ctx)
-	}
-	if ft.state.httpClient != nil {
-		ft.state.httpClient.CloseIdleConnections()
-	}
+	ft.state.close(ctx)
 }
 
 // Extensions struct contains what is needed to bind webhook handlers
@@ -322,14 +366,25 @@ func (c *Controller) syncFleetAutoscaler(ctx context.Context, key string) error 
 		return c.cleanFasThreads(ctx, key)
 	}
 
-	// The state is protected by the workerqueue ensuring that we don't process the same queue item concurrently,
-	// and we're only going to get here if the fasThread for this FleetAutoscaler exists,
-	// so we can safely read the state without a lock over the whole function.
 	c.fasThreadMutex.Lock()
 	thread, ok := c.fasThreads[fas.ObjectMeta.UID]
 	c.fasThreadMutex.Unlock()
 	if !ok {
 		return c.errs.New("There should be a fasThread for the FleetAutoscaler, but it was not found")
+	}
+
+	if !thread.state.acquire() {
+		return nil
+	}
+	defer thread.state.release(ctx)
+
+	syncCtx := ctx
+	if thread.ctx != nil {
+		var syncCancel context.CancelFunc
+		syncCtx, syncCancel = context.WithCancel(ctx)
+		defer syncCancel()
+		stopCancel := context.AfterFunc(thread.ctx, syncCancel)
+		defer stopCancel()
 	}
 
 	// Retrieve the fleet by spec name
@@ -366,7 +421,11 @@ func (c *Controller) syncFleetAutoscaler(ctx context.Context, key string) error 
 
 	currentReplicas := fleet.Status.Replicas
 	gameServerNamespacedLister := c.gameServerLister.GameServers(fleet.ObjectMeta.Namespace)
-	desiredReplicas, scalingLimited, err := computeDesiredFleetSize(ctx, thread.state, fas.Spec.Policy, fleet, gameServerNamespacedLister, c.counter.Counts(), &fasLog)
+	desiredReplicas, scalingLimited, err := computeDesiredFleetSize(syncCtx, thread.state, fas.Spec.Policy, fleet, gameServerNamespacedLister, c.counter.Counts(), &fasLog)
+
+	if thread.ctx != nil && thread.ctx.Err() != nil {
+		return nil
+	}
 
 	// If the err is not nil and not an inactive schedule error (ignorable in this case), then record the event
 	if err != nil {
@@ -502,6 +561,7 @@ func (c *Controller) addFasThread(fas *autoscalingv1.FleetAutoscaler, lock bool)
 	// store against the UID, as there is no guarantee the name is unique over time.
 	ctx, cancel := context.WithCancel(context.Background())
 	thread := fasThread{
+		ctx:        ctx,
 		cancel:     cancel,
 		generation: fas.Generation,
 		state:      &fasState{},
@@ -515,6 +575,7 @@ func (c *Controller) addFasThread(fas *autoscalingv1.FleetAutoscaler, lock bool)
 	// Seems unlikely that concurrent events could fire at the same time for the same UID,
 	// but just in case, let's check.
 	if _, ok := c.fasThreads[fas.ObjectMeta.UID]; ok {
+		cancel()
 		return
 	}
 	c.fasThreads[fas.ObjectMeta.UID] = thread

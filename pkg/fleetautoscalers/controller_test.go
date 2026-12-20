@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -1180,9 +1181,9 @@ func TestControllerCleanFasThreads(t *testing.T) {
 
 	c.fasThreadMutex.Lock()
 	c.fasThreads = map[types.UID]fasThread{
-		"1":                {func() {}, &fasState{}, 1},
-		"2":                {func() {}, &fasState{}, 2},
-		fas.ObjectMeta.UID: {func() {}, &fasState{}, 3},
+		"1":                {cancel: func() {}, state: &fasState{}, generation: 1},
+		"2":                {cancel: func() {}, state: &fasState{}, generation: 2},
+		fas.ObjectMeta.UID: {cancel: func() {}, state: &fasState{}, generation: 3},
 	}
 	c.fasThreadMutex.Unlock()
 
@@ -1192,6 +1193,104 @@ func TestControllerCleanFasThreads(t *testing.T) {
 
 	require.Len(t, c.fasThreads, 1)
 	require.Equal(t, int64(3), c.fasThreads[fas.ObjectMeta.UID].generation)
+}
+
+func TestFasStateLifecycle(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	state := &fasState{httpClient: &http.Client{}}
+
+	require.True(t, state.acquire())
+	state.close(ctx)
+	assert.False(t, state.acquire())
+	state.mu.Lock()
+	assert.NotNil(t, state.httpClient)
+	state.mu.Unlock()
+
+	state.release(ctx)
+	state.mu.Lock()
+	assert.Nil(t, state.httpClient)
+	state.mu.Unlock()
+}
+
+func TestControllerDeleteFasThreadDuringInFlightWebhook(t *testing.T) {
+	t.Parallel()
+
+	reqStarted := make(chan struct{})
+	reqCanceled := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		close(reqStarted)
+		<-r.Context().Done()
+		close(reqCanceled)
+	}))
+	defer srv.Close()
+
+	c, m := newFakeController()
+	fas, f := defaultFixtures()
+	urlStr := srv.URL
+	fas.Spec.Policy = autoscalingv1.FleetAutoscalerPolicy{
+		Type:    autoscalingv1.WebhookPolicyType,
+		Webhook: &pluginsv1.URLConfiguration{URL: &urlStr},
+	}
+
+	m.AgonesClient.AddReactor("list", "fleets", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, &agonesv1.FleetList{Items: []agonesv1.Fleet{*f}}, nil
+	})
+	m.AgonesClient.AddReactor("list", "fleetautoscalers", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, &autoscalingv1.FleetAutoscalerList{Items: []autoscalingv1.FleetAutoscaler{*fas}}, nil
+	})
+
+	var statusUpdated atomic.Bool
+	m.AgonesClient.AddReactor("update", "fleetautoscalers", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		statusUpdated.Store(true)
+		return true, fas, nil
+	})
+
+	ctx, cancel := agtesting.StartInformers(m, c.fleetSynced, c.fleetAutoscalerSynced)
+	defer cancel()
+
+	c.addFasThread(fas, true)
+	c.fasThreadMutex.Lock()
+	state := c.fasThreads[fas.ObjectMeta.UID].state
+	c.fasThreadMutex.Unlock()
+
+	key, err := cache.MetaNamespaceKeyFunc(fas)
+	require.NoError(t, err)
+
+	syncErrCh := make(chan error, 1)
+	go func() {
+		syncErrCh <- c.syncFleetAutoscaler(ctx, key)
+	}()
+
+	select {
+	case <-reqStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for webhook request")
+	}
+
+	start := time.Now()
+	c.deleteFasThread(ctx, fas, true)
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
+
+	select {
+	case <-reqCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight webhook request was not canceled on deleteFasThread")
+	}
+
+	select {
+	case err = <-syncErrCh:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for syncFleetAutoscaler")
+	}
+
+	assert.False(t, statusUpdated.Load())
+	state.mu.Lock()
+	assert.Nil(t, state.httpClient)
+	state.mu.Unlock()
 }
 
 func defaultFixtures() (*autoscalingv1.FleetAutoscaler, *agonesv1.Fleet) {
